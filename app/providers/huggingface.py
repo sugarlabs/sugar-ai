@@ -151,19 +151,27 @@ class HuggingFaceProvider(BaseProvider):
         return getattr(self._pipeline.tokenizer, "eos_token", None)
 
     async def close(self) -> None:
-        """Release provider resources."""
+        """Stop the inference worker, then drop the loaded pipeline and free
+        the device memory it held.
+
+        This provider runs inference locally and holds no HTTP client, so it
+        cannot use the base implementation. Switching models leaves several
+        GB of weights resident otherwise, which on a single-GPU box means the
+        next model fails to load."""
         if self._closed:
             return
 
         self._closed = True
-        if self._inference_worker is None:
-            return
+        if self._inference_worker is not None:
+            # The sentinel is queued after any accepted work, so shutdown never
+            # abandons a caller that is already awaiting an inference result.
+            await self._inference_queue.put((None, (), None))
+            await self._inference_worker
+            self._inference_worker = None
 
-        # The sentinel is queued after any accepted work, so shutdown never
-        # abandons a caller that is already awaiting an inference result.
-        await self._inference_queue.put((None, (), None))
-        await self._inference_worker
-        self._inference_worker = None
+        self._pipeline = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     async def health_check(self) -> bool:
         """Check the local pipeline without blocking FastAPI's event loop."""
